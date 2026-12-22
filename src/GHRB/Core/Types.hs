@@ -49,10 +49,10 @@ module GHRB.Core.Types
 
 import           Control.Applicative           (optional, (<|>))
 import qualified Data.ByteString.Lazy          as BL (ByteString)
-import           Data.HashMap.Strict           (HashMap)
-import qualified Data.HashMap.Strict           as Map (lookup)
-import           Data.HashSet                  (HashSet)
-import qualified Data.HashSet                  as Set (map, size, toList)
+import           Data.Map.Strict               (Map)
+import qualified Data.Map.Strict               as Map (lookup)
+import qualified Data.Set                      as S (Set)
+import qualified Data.Set                      as Set (map, size, toList)
 import           Distribution.Portage.Types    (Package, getCategory,
                                                 getPkgName, unwrapCategory,
                                                 unwrapPkgName)
@@ -69,7 +69,7 @@ import           Prettyprinter.Render.Terminal (AnsiStyle,
                                                 Color (Cyan, Green, Magenta, Red, Yellow),
                                                 color)
 
-type Set = HashSet
+type Set = S.Set
 
 type EmergePath = FilePath
 
@@ -146,7 +146,7 @@ data St = St
   , installed  :: PackageSet
   , untried    :: [Package]
   , package    :: Package
-  , reasons    :: HashMap Package String
+  , reasons    :: Map Package String
     -- ^ one-line explanation of each failure, downgrade or resolution
     -- failure
   } deriving (Eq)
@@ -215,7 +215,7 @@ prettyPrintSet = vsep . map prettyPrintPackage . Set.toList
 -- there is one.
 prettyReasons ::
      (Doc AnsiStyle -> Doc AnsiStyle)
-  -> HashMap Package String
+  -> Map Package String
   -> PackageSet
   -> Doc AnsiStyle
 prettyReasons colour rs = vsep . map line . Set.toList

@@ -15,7 +15,7 @@ import           Data.List                     (isSuffixOf)
 import qualified Data.Text                     as T (unpack)
 import qualified Data.Text.Encoding            as TE (decodeUtf8With)
 import           Data.Text.Encoding.Error      (lenientDecode)
-import qualified Data.HashSet                  as Set (difference, intersection,
+import qualified Data.Set                      as Set (difference, intersection,
                                                        size)
 import           Data.List                     (uncons)
 import           Data.Time.Clock               (UTCTime)

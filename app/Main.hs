@@ -19,7 +19,7 @@ module Main where
 
 import           Control.Monad                 (when)
 import           Control.Monad.IO.Class        (liftIO)
-import           Data.HashSet                  (toList)
+import           Data.Set                      (toList)
 import           Effectful                     (Eff, runEff, (:>))
 import           Effectful.Environment         (runEnvironment)
 import           Effectful.Exception           (finally)
