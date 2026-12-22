@@ -30,12 +30,13 @@ import           Effectful.State.Static.Shared (State, evalState)
 import           Effectful.Time                (Time, runTime)
 import Effectful.Concurrent (Concurrent, runConcurrent)
 import           GHRB.Core                     (buildEmptyState)
-import           GHRB.Core.Types               (Args, Running (Running), St,
+import           GHRB.Core.Types               (Args, Running (Aborted, Running), St,
                                                 getAllPackages, getPquery,
                                                 untried)
 import           GHRB.IO                       (allPackages, currentUntried,
                                                 randomBuild, terminate)
-import           GHRB.IO.Utils                 (getArgs, stderr)
+import           GHRB.IO.Utils                 (errorMessage, getArgs)
+import           System.Exit                   (exitFailure)
 import           List.Shuffle                  (shuffleIO)
 
 builder ::
@@ -46,10 +47,12 @@ builder ::
      , Time :> es
      , Concurrent :> es
      )
-  => Eff es ()
+  => Eff es Running
 builder = do
   running <- randomBuild
-  when (running == Running) (randomBuild >> builder)
+  if running == Running
+    then builder
+    else pure running
 
 main :: IO ()
 main =
@@ -59,14 +62,21 @@ main =
     runProcess $ do
       rawAp <- allPackages . getPquery $ args
       case rawAp of
-        Nothing ->
-          runReader args $ stderr "Could not get list of all available packages"
-        Just ap ->
+        Left err -> do
+          runReader args . errorMessage
+            $ "Could not get list of all available packages: " ++ err
+          liftIO exitFailure
+        Right ap ->
           runReader (args {getAllPackages = ap}) $ do
             rawNotInstalled <- currentUntried
             case rawNotInstalled of
-              Left _ -> stderr "Could not get list of uninstalled packages"
+              Left _ -> do
+                errorMessage "Could not get list of uninstalled packages"
+                liftIO exitFailure
               Right set -> do
                 untried' <- liftIO . shuffleIO . toList $ set
                 let state = initialState {untried = untried'}
-                runConcurrent . runTime . evalState state $ finally builder terminate
+                result <-
+                  runConcurrent . runTime . evalState state
+                    $ finally builder terminate
+                when (result == Aborted) (liftIO exitFailure)

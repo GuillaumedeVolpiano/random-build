@@ -8,6 +8,7 @@ module GHRB.IO.Utils
   , bStdout
   , stdout
   , logOutput
+  , errorMessage
   , getArgs
   ) where
 
@@ -37,10 +38,12 @@ import           Options.Applicative                     (execParser, fullDesc,
                                                           progDesc)
 import           Prettyprinter                           (Pretty,
                                                           SimpleDocStream,
+                                                          annotate,
                                                           defaultLayoutOptions,
                                                           layoutPretty, pretty,
                                                           unAnnotateS)
-import           Prettyprinter.Render.Terminal           (AnsiStyle)
+import           Prettyprinter.Render.Terminal           (AnsiStyle,
+                                                          Color (Red), color)
 import qualified Prettyprinter.Render.Terminal           as T (renderLazy)
 import qualified Prettyprinter.Render.Text               as TL (renderLazy)
 import           System.Exit                             (die)
@@ -62,6 +65,19 @@ stdout = bStdout . layoutPretty defaultLayoutOptions . pretty
 
 logOutput :: (FileSystem :> es) => FilePath -> String -> Eff es ()
 logOutput filepath = BL.writeFile filepath . BL.pack
+
+-- | Report an error that stops the program. Unlike 'stderr', it is never
+-- silenced: it always goes to the terminal's stderr, and to the log file too
+-- when there is one.
+errorMessage :: (FileSystem :> es, Reader Args :> es) => String -> Eff es ()
+errorMessage msg = do
+  let doc = layoutPretty defaultLayoutOptions . annotate (color Red) . pretty $ msg
+  BL.hPutStrLn IO.stderr . TL.encodeUtf8 . T.renderLazy $ doc
+  errmode <- asks getErrMode
+  case errmode of
+    OutFile fp ->
+      BL.appendFile fp . TL.encodeUtf8 . TL.renderLazy . unAnnotateS $ doc
+    _ -> pure ()
 
 stderr :: (FileSystem :> es, Reader Args :> es, Pretty a) => a -> Eff es ()
 stderr = bStderr . layoutPretty defaultLayoutOptions . pretty

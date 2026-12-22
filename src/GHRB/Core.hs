@@ -23,6 +23,8 @@ module GHRB.Core
   , -- untried packages checker
     getUntried
   , updateInstalled
+  , -- error reports
+    commandFailure
   ) where
 
 import           Control.Applicative        (many, optional, some, (<|>))
@@ -37,6 +39,7 @@ import qualified Data.Text                  as T (append, cons, pack)
 import           Data.Time.Clock            (UTCTime)
 import           Data.Time.Format           (defaultTimeLocale, formatTime)
 import           Data.Void                  (Void)
+import           System.Exit                (ExitCode (ExitFailure, ExitSuccess))
 import           Distribution.Portage.Types (Category (Category),
                                              Package (Package),
                                              PkgName (PkgName), getCategory,
@@ -97,6 +100,27 @@ parseDowngradeByLine =
      >> pure True)
     <|> (many (satisfy (/= '\n')) >> $(char '\n') >> parseDowngradeByLine)
     <|> (eof >> pure False)
+
+-- | Describe a failed command: what was run, its exit code and the captured
+-- stdout and stderr.
+commandFailure ::
+     FilePath -> [String] -> Maybe ExitCode -> String -> String -> String
+commandFailure exe cmdArgs exitCode out err =
+  unlines
+    $ ["  command: " ++ unwords (exe : map showArg cmdArgs)]
+        ++ maybe [] (\c -> ["  exit code: " ++ showExit c]) exitCode
+        ++ buffer "stdout" out
+        ++ buffer "stderr" err
+  where
+    showArg a
+      | null a || any (`elem` " \t\"'") a = show a
+      | otherwise = a
+    showExit ExitSuccess     = "0"
+    showExit (ExitFailure n) = show n
+    buffer name contents =
+      case lines contents of
+        [] -> ["  " ++ name ++ ": (empty)"]
+        ls -> ("  " ++ name ++ ":") : map ("    " ++) ls
 
 toDate :: UTCTime -> Text
 toDate = T.pack . formatTime defaultTimeLocale "%c"

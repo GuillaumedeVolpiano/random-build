@@ -33,7 +33,7 @@ module GHRB.Core.Types
     Output(Std, DevNull, OutFile)
   , PackageSet
   , -- Running state
-    Running(Running, Terminated)
+    Running(Running, Terminated, Aborted)
   , PrelimEmergeResult(PrelimEmergeSuccess, ResolveFailed,
                    TriedToDowngrade)
   , EmergeResult(BuildFailed, EmergeSuccess)
@@ -248,6 +248,9 @@ data Output
 -- | An ADT to report whether the program should have terminated
 data Running
   = Terminated
+    -- ^ stopped normally (nothing left to try)
+  | Aborted
+    -- ^ stopped because of an error
   | Running
   deriving (Eq)
 

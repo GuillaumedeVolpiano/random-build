@@ -32,6 +32,7 @@ import           Effectful.State.Static.Shared (State, get, gets, modify)
 import           Effectful.Time                (Time, currentTime)
 import           FlatParse.Basic               (Result (OK))
 import           GHRB.Core                     (addReason, addTried,
+                                                commandFailure,
                                                 failedResolve,
                                                 filePathPackage, hasCompleted,
                                                 hasDowngraded, hasFailed,
@@ -50,7 +51,7 @@ import           GHRB.Core.Types               (Args,
                                                 EmergeResult (BuildFailed, EmergeSuccess),
                                                 PackageSet,
                                                 PrelimEmergeResult (PrelimEmergeSuccess, ResolveFailed, TriedToDowngrade),
-                                                Running (Running, Terminated),
+                                                Running (Aborted, Running, Terminated),
                                                 St, Stderr, Stdout, failPackage,
                                                 getAllPackages, getEmerge,
                                                 getExplain,
@@ -64,32 +65,35 @@ import           GHRB.IO.Cmd                   (defaultEmergeArgs,
                                                 defaultPqueryArgs,
                                                 installedArgs, repo,
                                                 runTransparent)
-import           GHRB.IO.Utils                 (bStderr, bStdout, logOutput,
+import           GHRB.IO.Utils                 (bStderr, bStdout, errorMessage,
+                                                logOutput,
                                                 stderr, stdout)
 import           System.Exit                   (ExitCode (ExitFailure, ExitSuccess))
 
 tmpLogRoot :: String
 tmpLogRoot = "/tmp/random-pkg-"
 
-runPquery ::
-     (Process :> es, Reader Args :> es)
-  => [String]
-  -> Eff es (ExitCode, Maybe PackageSet, String)
-runPquery args = do
-  pquery <- asks getPquery
-  let args' = args ++ defaultPqueryArgs
-  (exitCode, packageList, stdErr) <- readProcessWithExitCode pquery args' ""
-  case exitCode of
-    ExitSuccess -> pure (exitCode, parsePackageList packageList, stdErr)
-    _           -> pure (exitCode, Nothing, stdErr)
+-- | Run pquery and parse the package list it prints. On failure, the error
+-- describes the command, its exit code and its output.
+pqueryPackages ::
+     (Process :> es) => FilePath -> [String] -> Eff es (Either String PackageSet)
+pqueryPackages pquery args = do
+  (exitCode, packageList, stdErr) <- readProcessWithExitCode pquery args ""
+  let report = commandFailure pquery args (Just exitCode) packageList stdErr
+  pure
+    $ case exitCode of
+        ExitSuccess ->
+          case parsePackageList packageList of
+            Just packageSet -> Right packageSet
+            Nothing ->
+              Left ("could not parse the output of pquery\n" ++ report)
+        ExitFailure 127 ->
+          Left ("pquery could not be run (is it installed?)\n" ++ report)
+        ExitFailure _ -> Left ("pquery failed\n" ++ report)
 
-allPackages :: (Process :> es) => FilePath -> Eff es (Maybe PackageSet)
-allPackages pquery = do
-  let args = defaultPqueryArgs ++ ["--repo", repo]
-  (exitCode, packageList, _) <- readProcessWithExitCode pquery args ""
-  case exitCode of
-    ExitSuccess -> pure (parsePackageList packageList)
-    _           -> pure Nothing
+allPackages ::
+     (Process :> es) => FilePath -> Eff es (Either String PackageSet)
+allPackages pquery = pqueryPackages pquery (defaultPqueryArgs ++ ["--repo", repo])
 
 runEmerge ::
      (Process :> es, Reader Args :> es)
@@ -128,27 +132,13 @@ currentInstalled ::
      (Reader Args :> es, Process :> es, FileSystem :> es)
   => Eff es (Either Running PackageSet)
 currentInstalled = do
-  (exitCode, inst, stdErr) <- runPquery installedArgs
-  case exitCode of
-    ExitSuccess ->
-      case inst of
-        (Just packageSet) -> pure . Right $ packageSet
-        Nothing ->
-          bStderr (prettyMessage "pquery output parsing failed")
-            >> pure (Left Terminated)
-    ExitFailure 127 ->
-      bStderr
-        (prettyMessage "Received exit code 127 from pquery. Is it installed")
-        >> pure (Left Terminated)
-    ExitFailure 1 -> pure (Left Terminated)
-    ExitFailure ef ->
-      bStderr
-        (prettyMessage
-           $ "pquery exited with unsuccessful code "
-               ++ show ef
-               ++ "\n"
-               ++ stdErr)
-        >> pure (Left Terminated)
+  pquery <- asks getPquery
+  result <- pqueryPackages pquery (installedArgs ++ defaultPqueryArgs)
+  case result of
+    Right packageSet -> pure (Right packageSet)
+    Left err ->
+      errorMessage ("Could not get the list of installed packages: " ++ err)
+        >> pure (Left Aborted)
 
 tryInstall ::
      ( FileSystem :> es
@@ -213,9 +203,12 @@ install = do
         bStderr . prettyFail $ "    " ++ reason
         modify (addReason pkg reason)
   (exitCode', _, _) <- runHaskellUpdater
-  if exitCode' /= ExitSuccess
-    then pure (result, Terminated)
-    else pure (result, Running)
+  case exitCode' of
+    ExitSuccess -> pure (result, Running)
+    ExitFailure n -> do
+      errorMessage
+        $ "haskell-updater failed with exit code " ++ show n ++ ", stopping."
+      pure (result, Aborted)
 
 failed ::
      (State St :> es, Reader Args :> es, FileSystem :> es, Process :> es)
