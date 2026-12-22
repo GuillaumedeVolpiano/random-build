@@ -15,6 +15,7 @@ module GHRB.Core.Types
   , getHU
   , getOutputMode
   , getErrMode
+  , getExplain
   , getAllPackages
   , args
   , -- The process state
@@ -27,6 +28,7 @@ module GHRB.Core.Types
   , unresolved
   , untried
   , package
+  , reasons
   , -- OutputMode
     Output(Std, DevNull, OutFile)
   , PackageSet
@@ -47,12 +49,14 @@ module GHRB.Core.Types
 
 import           Control.Applicative           (optional, (<|>))
 import qualified Data.ByteString.Lazy          as BL (ByteString)
+import           Data.HashMap.Strict           (HashMap)
+import qualified Data.HashMap.Strict           as Map (lookup)
 import           Data.HashSet                  (HashSet)
 import qualified Data.HashSet                  as Set (map, size, toList)
 import           Distribution.Portage.Types    (Package, getCategory,
                                                 getPkgName, unwrapCategory,
                                                 unwrapPkgName)
-import           Options.Applicative           (Parser, flag', help, long,
+import           Options.Applicative           (Parser, flag, flag', help, long,
                                                 metavar, short, strOption,
                                                 value)
 
@@ -110,6 +114,8 @@ data Args = Args
   , getHU          :: String
   , getOutputMode  :: Output
   , getErrMode     :: Output
+  , getExplain     :: Bool
+    -- ^ explain each failure on one line
   , getAllPackages :: PackageSet
   }
 
@@ -140,6 +146,9 @@ data St = St
   , installed  :: PackageSet
   , untried    :: [Package]
   , package    :: Package
+  , reasons    :: HashMap Package String
+    -- ^ one-line explanation of each failure, downgrade or resolution
+    -- failure
   } deriving (Eq)
 
 prettyPrintSt :: St -> SimpleDocStream AnsiStyle
@@ -163,19 +172,19 @@ prettySt st =
     <> pretty "Failed:"
     <> hardline
     <> hardline
-    <> failure (prettyPrintSet . Set.map snd $ failed st)
+    <> prettyReasons failure (reasons st) (Set.map snd $ failed st)
     <> hardline
     <> hardline
     <> pretty "These packages tried to downgrade:"
     <> hardline
     <> hardline
-    <> preMergeFailure (prettyPrintSet . Set.map snd $ downgrade st)
+    <> prettyReasons preMergeFailure (reasons st) (Set.map snd $ downgrade st)
     <> hardline
     <> hardline
     <> pretty "These packages failed to resolve:"
     <> hardline
     <> hardline
-    <> preMergeFailure (prettyPrintSet . Set.map snd $ unresolved st)
+    <> prettyReasons preMergeFailure (reasons st) (Set.map snd $ unresolved st)
     <> hardline
     <> hardline
     <> pretty "Statistics:"
@@ -201,6 +210,19 @@ prettySt st =
 
 prettyPrintSet :: PackageSet -> Doc ann
 prettyPrintSet = vsep . map prettyPrintPackage . Set.toList
+
+-- | Print each package, followed by the explanation of its failure when
+-- there is one.
+prettyReasons ::
+     (Doc AnsiStyle -> Doc AnsiStyle)
+  -> HashMap Package String
+  -> PackageSet
+  -> Doc AnsiStyle
+prettyReasons colour rs = vsep . map line . Set.toList
+  where
+    line p =
+      colour (prettyPrintPackage p)
+        <> maybe mempty (\r -> pretty ':' <+> pretty r) (Map.lookup p rs)
 
 prettyPrintPackage :: Package -> Doc ann
 prettyPrintPackage p =
@@ -258,6 +280,15 @@ args =
             Nothing -> Std
             Just a -> a)
            <$> optional (logFile <|> stdErr <|> quiet))
+    <*> flag
+          True
+          False
+          (long "no-explain"
+             <> short 'n'
+             <> help
+                  "Do not explain why packages failed, tried to downgrade or \
+                  \failed to resolve (skips reading build logs and the extra \
+                  \emerge runs looking for the causes of downgrades)")
     <*> pure mempty
 
 outputFile :: Parser Output

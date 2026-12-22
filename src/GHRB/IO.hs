@@ -8,28 +8,44 @@ module GHRB.IO
   , currentUntried
   ) where
 
+import           Control.Exception             (IOException)
+import           Control.Monad                 (when)
 import qualified Data.ByteString.Char8         as BS (pack)
+import           Data.List                     (isSuffixOf)
+import qualified Data.Text                     as T (unpack)
+import qualified Data.Text.Encoding            as TE (decodeUtf8With)
+import           Data.Text.Encoding.Error      (lenientDecode)
 import qualified Data.HashSet                  as Set (difference, intersection,
                                                        size)
 import           Data.List                     (uncons)
-import qualified Data.Text                     as T (unpack)
 import           Data.Time.Clock               (UTCTime)
 import           Distribution.Portage.Types    (Package)
 import           Effectful                     (Eff, (:>))
 import           Effectful.Concurrent          (Concurrent)
+import qualified Effectful.Exception           as E (try)
 import           Effectful.FileSystem          (FileSystem)
+import qualified Effectful.FileSystem.IO.ByteString as FS (readFile)
 import           Effectful.Process             (Process,
                                                 readProcessWithExitCode)
 import           Effectful.Reader.Static       (Reader, asks)
 import           Effectful.State.Static.Shared (State, get, gets, modify)
 import           Effectful.Time                (Time, currentTime)
 import           FlatParse.Basic               (Result (OK))
-import           GHRB.Core                     (addTried, failedResolve,
+import           GHRB.Core                     (addReason, addTried,
+                                                failedResolve,
                                                 filePathPackage, hasCompleted,
                                                 hasDowngraded, hasFailed,
                                                 parseDowngrades,
                                                 parsePackageList, prettyPackage,
                                                 toDate, updateInstalled)
+import           GHRB.Core.Diagnose            (BuildDiagnosis (ConfigureDeps, Diagnosis),
+                                                CabalDep (cdConstraint, cdName),
+                                                FailedBuild (fbCpv, fbLogFile),
+                                                diagnoseBuildLog,
+                                                downgradeAtom, findDowngrades,
+                                                findFailedBuilds,
+                                                prettyDowngrade,
+                                                summarizeResolve)
 import           GHRB.Core.Types               (Args,
                                                 EmergeResult (BuildFailed, EmergeSuccess),
                                                 PackageSet,
@@ -37,11 +53,12 @@ import           GHRB.Core.Types               (Args,
                                                 Running (Running, Terminated),
                                                 St, Stderr, Stdout, failPackage,
                                                 getAllPackages, getEmerge,
+                                                getExplain,
                                                 getHU, getPquery, installed,
                                                 package, prettyPrintSt,
                                                 successPackage, untried)
-import           GHRB.Core.Utils               (prettyMessage, prettyPreMerge,
-                                                prettyTry)
+import           GHRB.Core.Utils               (prettyFail, prettyMessage,
+                                                prettyPreMerge, prettyTry)
 import           GHRB.IO.Cmd                   (defaultEmergeArgs,
                                                 defaultHUArgs,
                                                 defaultPqueryArgs,
@@ -178,7 +195,7 @@ install ::
 install = do
   pkg <- gets package
   bStderr . prettyMessage $ "Preliminary emerge run succeeded..."
-  (exitCode, _, _) <- runEmerge ["--keep-going=y", "--color=n"] pkg
+  (exitCode, stdOut, stdErr) <- runEmerge ["--keep-going=y", "--color=n"] pkg
   time <- currentTime
   let result =
         if exitCode == ExitSuccess
@@ -186,14 +203,22 @@ install = do
           else BuildFailed time
   if exitCode == ExitSuccess
     then bStderr (successPackage pkg)
-    else bStderr (failPackage pkg)
+    else do
+      let output = stdOut ++ stdErr
+      bStderr (failPackage pkg)
+      logPortageOutput time "build-failed-" pkg output
+      explain <- asks getExplain
+      when explain $ do
+        reason <- diagnoseBuild pkg output
+        bStderr . prettyFail $ "    " ++ reason
+        modify (addReason pkg reason)
   (exitCode', _, _) <- runHaskellUpdater
   if exitCode' /= ExitSuccess
     then pure (result, Terminated)
     else pure (result, Running)
 
 failed ::
-     (State St :> es, Reader Args :> es, FileSystem :> es)
+     (State St :> es, Reader Args :> es, FileSystem :> es, Process :> es)
   => String
   -> PrelimEmergeResult
   -> Eff es ()
@@ -212,6 +237,129 @@ failed output result = do
   logPortageOutput time prefix pkg output
   bStderr . prettyPreMerge $ (T.unpack . prettyPackage $ pkg) ++ message
   modify (op time pkg)
+  explain <- asks getExplain
+  when explain $ do
+    reason <-
+      case result of
+        TriedToDowngrade _ -> explainDowngrades pkg output
+        _                  -> pure (summarizeResolve output)
+    bStderr . prettyPreMerge $ "    " ++ reason
+    modify (addReason pkg reason)
+
+-- | Explain each downgrade found in a --pretend output, by asking portage
+-- to keep the installed version and reporting what prevents it.
+explainDowngrades ::
+     (State St :> es, Reader Args :> es, FileSystem :> es, Process :> es)
+  => Package
+  -> String
+  -> Eff es String
+explainDowngrades pkg output =
+  case findDowngrades output of
+    [] -> pure "downgrade detected, but its target could not be identified"
+    ds -> joinReasons <$> mapM explain (take 3 ds)
+  where
+    explain d = do
+      bStderr . prettyMessage
+        $ "Looking for the cause of the downgrade of " ++ prettyDowngrade d
+      (exitCode, out, err) <-
+        runEmerge ["--pretend", "--color=n", downgradeAtom d] pkg
+      stderr ("pretend_return: " ++ out ++ err)
+      let cause =
+            case exitCode of
+              ExitSuccess ->
+                "keeping " ++ downgradeAtom d ++ " resolves fine, no forced cause"
+              _ -> summarizeResolve (out ++ err)
+      pure (prettyDowngrade d ++ " (cause: " ++ cause ++ ")")
+
+-- | Summarize, on one line, why the packages of a failed emerge run failed.
+diagnoseBuild ::
+     (FileSystem :> es, Process :> es, Reader Args :> es)
+  => Package
+  -> String
+  -> Eff es String
+diagnoseBuild pkg output =
+  case findFailedBuilds output of
+    [] -> pure "emerge failed without reporting a failed package (see log)"
+    fbs -> joinReasons <$> mapM explain fbs
+  where
+    target = T.unpack (prettyPackage pkg) ++ "-"
+    explain fb = do
+      logText <- maybe (pure Nothing) readBuildLog (fbLogFile fb)
+      diag <-
+        case diagnoseBuildLog <$> logText of
+          Nothing -> pure "no readable build log"
+          Just (Diagnosis d) -> pure d
+          Just (ConfigureDeps deps) -> explainConfigureDeps deps
+      let isTarget =
+            target `isPrefixOf'` fbCpv fb
+      pure
+        $ if isTarget
+            then fbCpv fb ++ " " ++ diag
+            else "dependency " ++ fbCpv fb ++ " " ++ diag
+    isPrefixOf' a b = take (length a) b == a
+
+joinReasons :: [String] -> String
+joinReasons []     = ""
+joinReasons (r:rs) = r ++ concatMap ("; " ++) rs
+
+-- | Read a build log, decompressing it if needed.
+readBuildLog ::
+     (FileSystem :> es, Process :> es) => FilePath -> Eff es (Maybe String)
+readBuildLog path
+  | ".gz" `isSuffixOf` path = do
+    r <- E.try (readProcessWithExitCode "gzip" ["-dc", path] "")
+    pure
+      $ case r of
+          Right (ExitSuccess, out, _) -> Just out
+          Right _                     -> Nothing
+          Left e                      -> const Nothing (e :: IOException)
+  | otherwise = do
+    r <- E.try (FS.readFile path)
+    pure
+      $ case r of
+          Right bytes -> Just (T.unpack (TE.decodeUtf8With lenientDecode bytes))
+          Left e      -> const Nothing (e :: IOException)
+
+-- | Tell apart, among the dependencies Cabal could not find, those that are
+-- installed in a version outside the bounds and those that are absent.
+explainConfigureDeps :: (Process :> es) => [CabalDep] -> Eff es String
+explainConfigureDeps deps = do
+  found <- mapM (\d -> (,) d <$> installedVersions (cdName d)) deps
+  let unknown = [cdConstraint d | (d, Nothing) <- found]
+      bounds =
+        [ cdConstraint d ++ " (installed " ++ unwords vs ++ ")"
+        | (d, Just vs@(_:_)) <- found
+        ]
+      missing = [cdConstraint d | (d, Just []) <- found]
+      section _ [] = []
+      section name xs = [name ++ ": " ++ commas xs]
+      commas []     = ""
+      commas (x:xs) = x ++ concatMap (", " ++) xs
+      sections =
+        section "out of bounds" bounds
+          ++ section "missing dependency" missing
+          ++ section "unsatisfied" unknown
+  pure $ "configure: " ++ joinSections sections
+  where
+    joinSections []     = ""
+    joinSections (x:xs) = x ++ concatMap ("; " ++) xs
+
+-- | The installed versions of a GHC package: Nothing when ghc-pkg cannot be
+-- queried, Just [] when the package is not installed.
+installedVersions :: (Process :> es) => String -> Eff es (Maybe [String])
+installedVersions name = do
+  r <-
+    E.try
+      (readProcessWithExitCode
+         "ghc-pkg"
+         ["--simple-output", "field", name, "version"]
+         "")
+  pure
+    $ case r of
+        Right (ExitSuccess, out, _)    -> Just (words out)
+        Right (ExitFailure 1, _, _)    -> Just []
+        Right _                        -> Nothing
+        Left e                         -> const Nothing (e :: IOException)
 
 logPortageOutput ::
      (FileSystem :> es, Reader Args :> es)

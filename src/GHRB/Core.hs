@@ -10,6 +10,7 @@ module GHRB.Core
   , hasCompleted
   , hasFailed
   , addTried
+  , addReason
   , -- Package parser
     parsePackageList
   , parseDowngrades
@@ -28,6 +29,7 @@ import           Control.Applicative        (many, optional, some, (<|>))
 import           Control.Monad              (void)
 import qualified Data.ByteString            as BS (ByteString)
 import qualified Data.ByteString.Char8      as BS (pack)
+import qualified Data.HashMap.Strict        as Map (insert)
 import qualified Data.HashSet               as Set (insert, member)
 import           Data.List                  (partition)
 import           Data.Text                  (Text)
@@ -45,10 +47,12 @@ import           FlatParse.Basic            (Parser, Result (OK), char, eof,
                                              runParser, satisfy, string)
 import           GHRB.Core.Types            (PackageSet, St (St), completed,
                                              downgrade, failed, installed,
-                                             tried, unresolved, untried)
+                                             reasons, tried, unresolved,
+                                             untried)
 
 buildEmptyState :: St
-buildEmptyState = St mempty mempty mempty mempty mempty mempty mempty undefined
+buildEmptyState =
+  St mempty mempty mempty mempty mempty mempty mempty undefined mempty
 
 parsePackageList :: String -> Maybe PackageSet
 parsePackageList packageList =
@@ -125,6 +129,9 @@ hasCompleted t p st = st {completed = Set.insert (t, p) . completed $ st}
 
 hasFailed :: UTCTime -> Package -> St -> St
 hasFailed t p st = st {failed = Set.insert (t, p) . failed $ st}
+
+addReason :: Package -> String -> St -> St
+addReason p r st = st {reasons = Map.insert p r . reasons $ st}
 
 addTried :: Package -> St -> St
 addTried p st = st {tried = Set.insert p . tried $ st}

@@ -96,6 +96,7 @@ library
   import:            warnings, shared-properties
   exposed-modules:
     GHRB.Core
+    GHRB.Core.Diagnose
     GHRB.Core.Types
     GHRB.Core.Utils
     GHRB.IO
