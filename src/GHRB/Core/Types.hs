@@ -262,7 +262,7 @@ args =
              <> help "Path to the eix binary")
     <*> strOption
           (long "emerge"
-             <> short 'e'
+             <> short 'E'
              <> metavar "Filepath"
              <> value ""
              <> help "Path to the emerge binary")
